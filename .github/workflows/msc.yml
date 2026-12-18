@@ -1,0 +1,60 @@
+name: Build msc
+
+on:
+  push:
+    paths:
+      - 'msc/**'
+      - '.github/workflows/msc.yml'
+  pull_request:
+    paths:
+      - 'msc/**'
+      - '.github/workflows/msc.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install RISC-V toolchain (xPack)
+        run: |
+          XPACK_VER=13.2.0-2
+          curl -fsSL -o riscv.tar.gz \
+            "https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v${XPACK_VER}/xpack-riscv-none-elf-gcc-${XPACK_VER}-linux-x64.tar.gz"
+          mkdir -p "$HOME/riscv-toolchain"
+          tar -xzf riscv.tar.gz -C "$HOME/riscv-toolchain" --strip-components=1
+          echo "$HOME/riscv-toolchain/bin" >> "$GITHUB_PATH"
+
+      - name: Check toolchain
+        run: riscv-none-elf-gcc --version
+
+      - name: Build msc firmware
+        run: make -C msc
+
+      - name: Run msc host tests
+        run: |
+          set -euo pipefail
+          cd msc
+          cc -DMSC_HOST_TEST tests/host_test.c src/msc.c -o /tmp/msc_host_test
+          /tmp/msc_host_test
+          cc -Wall -Wextra tests/ring_test.c -o /tmp/msc_ring_test
+          /tmp/msc_ring_test
+          cc -DMSC_HOST_TEST tests/sim64.c src/msc.c -o /tmp/msc_sim64
+          # sim64 prints failures=N and always exits 0. Gate on the
+          # scenarios README-TEST.md records as failures=0.
+          for s in A B D E F G H J K; do
+            /tmp/msc_sim64 "$s" | tee "/tmp/sim64_${s}.log"
+            grep -qx 'failures=0' "/tmp/sim64_${s}.log"
+          done
+
+      - name: Upload msc firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ch32v307-msc-firmware
+          path: |
+            msc/build/*.bin
+            msc/build/*.hex
+            msc/build/*.elf
+          if-no-files-found: error
