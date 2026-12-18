@@ -259,7 +259,10 @@ static void ep_in_nak(void){
 
 /* ---- generated file contents ---- */
 static const char readme_text[] =
-    "CH32V307 SPI FLASH PROGRAMMER (MSC v3.19 HS, STREAMING)\r\n"
+    /* SMCPKG_SUPPORT>>>GrokBuildXXX */
+    /* "CH32V307 SPI FLASH PROGRAMMER (MSC v3.19 HS, STREAMING)\r\n" */
+    "CH32V307 SPI FLASH PROGRAMMER (MSC v3.20 HS, STREAMING)\r\n"
+    /* SMCPKG_SUPPORT<<<GrokBuildYYY */
     "\r\n"
     "Drag Flash.rom or Flash.bin onto this drive: it is\r\n"
     "erased/programmed to the SPI flash as it arrives\r\n"

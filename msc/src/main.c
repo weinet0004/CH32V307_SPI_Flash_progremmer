@@ -143,6 +143,9 @@ static char spi_mode_str[80] = "1.5MHz (not negotiated yet)";
 static uint8_t boot_jedec_id[3] = {0xFF, 0xFF, 0xFF};
 static uint8_t boot_id_stable = 0;     /* 8/8 identical at boot */
 static uint8_t flash_fast_read = 0;    /* Macronix C2: 0x0C */
+/* v3.20: `s` pins the ceiling so `i` cannot climb back to
+ * 24MHz. Cleared by boot / CONFIG re-negotiation. */
+static uint8_t spi_speed_manual = 0;
 /* v3.16: GPIO slew for CS/SCK/MOSI. 50MHz slew on Dupont
  * wiring rings badly (2026-12-18: 24MHz JEDEC 8/8 stable
  * yet data verify error at 2MB into a 64MB burn). Low
@@ -281,6 +284,10 @@ static uint8_t flash_status(void); /* defined below */
 static uint8_t flash_rdscur(void);
 static int flash_wait_wip_clear(uint32_t timeout_ms);
 static int flash_unlock_protection(const uint8_t id[3]);
+/* v3.20 continuous-read probe. Defined below flash_read_cmd. */
+static int spi_probe(uint8_t start_idx, int attempts, int log_raw,
+                     uint8_t id_out[3], uint8_t *status_out);
+static uint8_t spi_cap_index(uint8_t cap_mhz);
 /* v3.15: chip mode reset. Hardware 2026-12-18 v3.14:
  * 'i' consistently read JEDEC 00 00 14, live re-read
  * sample 02 00 10 -- shifted-looking garbage vs the real
@@ -537,60 +544,61 @@ static void cdc_puts_u32(uint32_t v){
     while (n) cdc_send(&buf[--n], 1);
 }
 /* Boot negotiation: highest speed whose JEDEC ID reads
- * 8/8 identical and plausible. An unknown-manufacturer ID
- * that is 8/8 stable with a sane capacity byte is accepted
- * only at 6MHz and the slower ID fallbacks. If nothing is
- * stable, remain at 1.5MHz with boot_id_stable=0; capacity
- * fallback in main() then applies and programming will be
- * refused until a stable ID is seen. */
+ * 8/8 identical and plausible AND whose 4096-byte
+ * continuous read matches a 1.5MHz READ4B reference.
+ * An unknown-manufacturer ID that is 8/8 stable with a
+ * sane capacity byte is accepted only at 6MHz and the
+ * slower ID fallbacks. If nothing is stable, remain at
+ * 1.5MHz with boot_id_stable=0; capacity fallback in
+ * main() then applies and programming will be refused
+ * until a stable ID is seen. */
 /* cap_mhz: CONFIG.INI spi_speed cap (0=auto). Negotiation
- * starts at the cap and only drops: a forced speed that is
- * not 8/8 JEDEC-stable falls back, never burns unstable. */
+ * starts at the cap and only drops: a forced speed that
+ * fails JEDEC or the 4KB burst check falls back, never
+ * burns unstable. */
+static uint8_t spi_cap_index(uint8_t cap_mhz){
+    /* v3.15: auto starts at 24MHz, not 48. 48MHz only
+     * when CONFIG.INI asks. */
+    if (cap_mhz == 6) return (uint8_t)SPI_SPEED_PROG_FLOOR;
+    if (cap_mhz == 12) return 2;
+    if (cap_mhz == 48) return 0;
+    return 1;
+}
 static void spi_negotiate_boot(uint8_t cap_mhz){
-    /* v3.15: auto starts at 24MHz, not 48: probing 48MHz on
-     * Dupont wiring gains nothing (never stable there) and
-     * leaves the bus in its worst signal state before the
-     * real negotiation. 48MHz only when CONFIG.INI asks. */
+    uint8_t id[3] = {0xFF, 0xFF, 0xFF};
+    uint8_t status = 0xFF;
     /* SMCPKG_SUPPORT>>>GrokBuildXXX */
     /* uint8_t idx = cap_mhz == 6 ? 3 : cap_mhz == 12 ? 2 :
      *               cap_mhz == 48 ? 0 : 1;
      * for (; idx < 4; idx++) {
+     *     JEDEC 8/8 alone accepted the speed. A 3-byte
+     *     RDID can pass at 24MHz over Dupont / SOIC clips
+     *     while a 4096-byte continuous read bit-errors.
+     * }
+     * uint8_t idx = cap_mhz == 6 ? (uint8_t)SPI_SPEED_PROG_FLOOR :
+     *               cap_mhz == 12 ? 2 :
+     *               cap_mhz == 48 ? 0 : 1;
+     * for (; idx < SPI_SPEED_COUNT; idx++) {
+     *     ... spi_jedec_stable8 && jedec_id_acceptable ->
+     *     memcpy(boot_jedec_id); boot_id_stable = 1; return;
+     * }
+     * boot_id_stable = 0;
+     * spi_mode_update("ID unstable/no chip, conservative");
      */
-    uint8_t idx = cap_mhz == 6 ? (uint8_t)SPI_SPEED_PROG_FLOOR :
-                  cap_mhz == 12 ? 2 :
-                  cap_mhz == 48 ? 0 : 1;
-    for (; idx < SPI_SPEED_COUNT; idx++) {
-    /* SMCPKG_SUPPORT<<<GrokBuildYYY */
-        uint8_t id[3], bad[3], st;
-        spi_set_speed(idx);
-        /* v3.11: a chip still busy (MCU reset mid-erase) or
-         * still in power-up ignores RDID and reads FF.
-         * Wait briefly for WIP to clear before judging the
-         * speed. Status FF is ambiguous (no chip vs busy),
-         * so do not burn the full wait on it; the boot
-         * caller retries the whole negotiation. */
-        st = flash_status();
-        if (st != 0xFF && (st & 0x01u))
-            flash_wait_wip_clear(100);
-        if (spi_jedec_stable8(id, bad) &&
-            /* SMCPKG_SUPPORT>>>GrokBuildXXX */
-            /* jedec_id_acceptable(id, idx == 3)) { */
-            jedec_id_acceptable(id, idx >= SPI_SPEED_PROG_FLOOR)) {
-            /* SMCPKG_SUPPORT<<<GrokBuildYYY */
-            memcpy(boot_jedec_id, id, 3);
-            boot_id_stable = 1;
-            spi_mode_update(jedec_id_plausible(id) ?
-                            "8/8 stable" :
-                            "8/8 stable, unknown mfr, floor");
-            return;
-        }
-        /* SMCPKG_SUPPORT>>>GrokBuildXXX */
-        /* if (idx == 3) memcpy(boot_jedec_id, id, 3); */
-        if (idx == SPI_SPEED_LAST) memcpy(boot_jedec_id, id, 3);
-        /* SMCPKG_SUPPORT<<<GrokBuildYYY */
+    spi_speed_manual = 0;   /* config / boot owns the ceiling */
+    if (!spi_probe(spi_cap_index(cap_mhz), 1, 0, id, &status)) {
+        memcpy(boot_jedec_id, id, 3);
+        boot_id_stable = 0;
+        spi_mode_update("ID unstable/no chip, conservative");
+    } else {
+        memcpy(boot_jedec_id, id, 3);
+        boot_id_stable = 1;
+        flash_fast_read = (id[0] == 0xC2);
+        spi_mode_update(jedec_id_plausible(id) ?
+                        "8/8 stable, burst OK" :
+                        "8/8 stable, unknown mfr, floor");
     }
-    boot_id_stable = 0;
-    spi_mode_update("ID unstable/no chip, conservative");
+    /* SMCPKG_SUPPORT<<<GrokBuildYYY */
 }
 /* Called by msc.c before the first erase/program of a run.
  * Re-verify 8/8 JEDEC == boot ID at the current speed; on
@@ -1035,51 +1043,38 @@ static void flash_read_cmd(uint32_t addr);
  * so 'm' and the programming bounds see the same chip. */
 static void cmd_jedec_id(void){
     uint8_t id[3] = {0xFF, 0xFF, 0xFF};
-    uint8_t bad[3] = {0xFF, 0xFF, 0xFF};
     uint8_t status = 0xFF;
-    uint8_t idx = spi_speed_idx;
-    int ok = 0;
-    for (;;) {
-        int attempt;
-        for (attempt = 0; attempt < 3 && !ok; attempt++) {
-            int stable;
-            if (attempt == 1) { spi_recover(); Delay_Ms(20); }
-            if (attempt == 2) flash_chip_reset();
-            status = flash_status();
-            if (status & 0x01u) flash_wait_wip_clear(300);
-            /* SMCPKG_SUPPORT>>>GrokBuildXXX */
-            /* spi_read_jedec(id);
-             * ok = jedec_id_acceptable(id, idx == 3);
-             * A single RDID was marked 8/8 stable, and only
-             * when the speed index changed. The same-speed
-             * success never updated boot_jedec_id and never
-             * called msc_update_jedec().
-             */
-            stable = spi_jedec_stable8(id, bad);
-            ok = stable &&
-                 jedec_id_acceptable(id, idx >= SPI_SPEED_PROG_FLOOR);
-            /* SMCPKG_SUPPORT<<<GrokBuildYYY */
-            if (!ok && attempt == 2) {
-                cdc_puts("[SPI] i raw @");
-                cdc_puts(spi_mhz_table[idx]);
-                cdc_puts(": ");
-                cdc_puts_jedec(id);
-                if (memcmp(id, bad, 3)) {
-                    cdc_puts(" sample ");
-                    cdc_puts_jedec(bad);
-                }
-                cdc_puts(" status ");
-                cdc_hex8(status);
-                cdc_puts("\r\n");
-            }
-        }
-        /* SMCPKG_SUPPORT>>>GrokBuildXXX */
-        /* if (ok || idx >= 3) break; */
-        if (ok || idx >= SPI_SPEED_LAST) break;
-        /* SMCPKG_SUPPORT<<<GrokBuildYYY */
-        idx++;
-        spi_set_speed(idx);
+    uint8_t start;
+    int ok;
+    /* SMCPKG_SUPPORT>>>GrokBuildXXX */
+    /* uint8_t bad[3] = {0xFF, 0xFF, 0xFF};
+     * uint8_t idx = spi_speed_idx;
+     * int ok = 0;
+     * for (;;) {
+     *     JEDEC 8/8 only. Pressing i after boot (or after s)
+     *     could keep, or climb back to, 24MHz on a 3-byte
+     *     RDID that a 4096-byte read cannot survive.
+     *     for (attempt = 0; attempt < 3 && !ok; attempt++)
+     *         stable = spi_jedec_stable8; ok = acceptable;
+     *     if (ok || idx >= SPI_SPEED_LAST) break;
+     *     idx++; spi_set_speed(idx);
+     * }
+     */
+    /* `s` pins the ceiling at the speed it just selected,
+     * so i (and then T) cannot climb back to 24MHz.
+     * Without that pin, i still will not go faster than
+     * the active speed or the CONFIG cap: boot already
+     * picked the fastest burst-stable clock, and a later
+     * data-verify drop must stick. The probe can only
+     * step down. */
+    if (spi_speed_manual) {
+        start = spi_speed_idx;
+    } else {
+        uint8_t cap_idx = spi_cap_index(msc_config_effective_cap());
+        start = spi_speed_idx > cap_idx ? spi_speed_idx : cap_idx;
     }
+    ok = spi_probe(start, 3, 1, id, &status);
+    /* SMCPKG_SUPPORT<<<GrokBuildYYY */
     if (ok) {
         int fallback = 0, adopted;
         uint32_t capacity = jedec_capacity_bytes(id, &fallback);
@@ -1088,7 +1083,7 @@ static void cmd_jedec_id(void){
             cdc_puts("[SPI] ID ");
             cdc_puts_jedec(id);
             cdc_puts(" @");
-            cdc_puts(spi_mhz_table[idx]);
+            cdc_puts(spi_mhz_table[spi_speed_idx]);
             cdc_puts(" stable, not synced while programming\r\n");
         } else {
             /* SMCPKG_SUPPORT>>>GrokBuildXXX */
@@ -1106,8 +1101,8 @@ static void cmd_jedec_id(void){
                             "8/8 stable, i" :
                             "8/8 stable, unknown mfr, i");
             cdc_puts("[SPI] ID OK at ");
-            cdc_puts(spi_mhz_table[idx]);
-            cdc_puts(", 8/8 synced");
+            cdc_puts(spi_mhz_table[spi_speed_idx]);
+            cdc_puts(", 8/8 synced, burst OK");
             if (!adopted)
                 cdc_puts("; volume sized at boot, replug to resize");
             cdc_puts("\r\n");
@@ -1319,6 +1314,197 @@ static uint8_t pattern_byte(uint32_t addr, int invert){
     uint8_t v = (uint8_t)(addr ^ (addr >> 8) ^ 0xA5u);
     return invert ? (uint8_t)~v : v;
 }
+/* IEEE CRC32, one byte. Streaming so a 4KB check needs
+ * no data buffer (RAM stays inside the 64KB link). */
+static uint32_t crc32_feed(uint32_t crc, uint8_t data){
+    int bit;
+    crc ^= data;
+    for (bit = 0; bit < 8; bit++) {
+        if (crc & 1u)
+            crc = (crc >> 1) ^ 0xEDB88320u;
+        else
+            crc >>= 1;
+    }
+    return crc;
+}
+/* Stream `len` bytes at `addr` into a CRC32. fast=0 forces
+ * READ4B (0x13). fast=1 uses the active opcode (FASTREAD4B
+ * on Macronix). Returns 0 on an SPI flag timeout. */
+static int spi_read_crc(uint32_t addr, uint32_t len, int fast,
+                        uint32_t *out){
+    uint32_t crc = 0xFFFFFFFFu;
+    uint32_t n;
+    uint8_t saved = flash_fast_read;
+    spi_timeout = 0;
+    if (!fast) flash_fast_read = 0;
+    flash_read_cmd(addr);
+    flash_fast_read = saved;
+    for (n = 0; n < len; n++) {
+        uint8_t b = spi1_xfer(0xFF);
+        if (spi_timeout) break;
+        crc = crc32_feed(crc, b);
+    }
+    flash_cs(0);
+    if (spi_timeout) {
+        spi_recover();
+        return 0;
+    }
+    *out = crc ^ 0xFFFFFFFFu;
+    return 1;
+}
+/* 4096 bytes at address 0, 1.5MHz, plain READ4B. Restores
+ * the caller's speed and fast-read flag. ~25ms. */
+static int spi_ref_crc32(uint32_t *out){
+    uint8_t saved_idx = spi_speed_idx;
+    uint8_t saved_fast = flash_fast_read;
+    int ok;
+    spi_set_speed(SPI_SPEED_LAST);
+    ok = spi_read_crc(0, 4096, 0, out);
+    flash_fast_read = saved_fast;
+    spi_set_speed(saved_idx);
+    return ok;
+}
+/* Two consecutive active-mode reads must match each other
+ * and the 1.5MHz READ4B reference. */
+static int spi_burst_pair_ok(uint32_t ref){
+    uint32_t a, b;
+    if (!spi_read_crc(0, 4096, 1, &a)) return 0;
+    if (!spi_read_crc(0, 4096, 1, &b)) return 0;
+    if (spi_timeout) return 0;
+    return a == b && a == ref;
+}
+static void spi_log_burst_unstable(uint8_t idx){
+    cdc_puts("[SPI] ");
+    cdc_puts(spi_mhz_table[idx]);
+    if (idx < SPI_SPEED_LAST)
+        cdc_puts(" burst read unstable, stepping down\r\n");
+    else
+        cdc_puts(" burst read unstable\r\n");
+}
+/* v3.20: JEDEC 8/8 plus a 4KB continuous-read CRC against
+ * the 1.5MHz READ4B reference. Walks from start_idx toward
+ * 1.5MHz. attempts is the RDID tries per speed (1 at boot,
+ * 3 for `i`, with recover/reset). log_raw prints the `i`
+ * raw line when a speed's RDID never settles. Does not
+ * commit boot_jedec_id / boot_id_stable; the caller does
+ * that only when it accepts the chip. On success the bus
+ * is left at the winning speed. Returns 1 on a clean
+ * speed, 0 if even 1.5MHz fails. */
+static int spi_probe(uint8_t start_idx, int attempts, int log_raw,
+                     uint8_t id_out[3], uint8_t *status_out){
+    uint8_t idx = start_idx;
+    uint8_t saved_fast = flash_fast_read;
+    uint8_t id[3] = {0xFF, 0xFF, 0xFF};
+    uint8_t status = 0xFF;
+    int have_ref = 0;
+    uint32_t ref = 0;
+    if (attempts < 1) attempts = 1;
+    if (idx >= SPI_SPEED_COUNT) idx = SPI_SPEED_LAST;
+    for (;;) {
+        uint8_t bad[3] = {0xFF, 0xFF, 0xFF};
+        int jedec_ok = 0;
+        int attempt;
+        spi_set_speed(idx);
+        for (attempt = 0; attempt < attempts && !jedec_ok; attempt++) {
+            int stable;
+            if (attempts > 1 && attempt == 1) {
+                spi_recover();
+                Delay_Ms(20);
+            }
+            if (attempts > 1 && attempt == 2)
+                flash_chip_reset();
+            status = flash_status();
+            if (attempts > 1) {
+                if (status & 0x01u) flash_wait_wip_clear(300);
+            } else if (status != 0xFF && (status & 0x01u)) {
+                flash_wait_wip_clear(100);
+            }
+            stable = spi_jedec_stable8(id, bad);
+            jedec_ok = stable &&
+                jedec_id_acceptable(id,
+                                    idx >= SPI_SPEED_PROG_FLOOR);
+            if (!jedec_ok && log_raw && attempt == attempts - 1) {
+                cdc_puts("[SPI] i raw @");
+                cdc_puts(spi_mhz_table[idx]);
+                cdc_puts(": ");
+                cdc_puts_jedec(id);
+                if (memcmp(id, bad, 3)) {
+                    cdc_puts(" sample ");
+                    cdc_puts_jedec(bad);
+                }
+                cdc_puts(" status ");
+                cdc_hex8(status);
+                cdc_puts("\r\n");
+            }
+        }
+        if (jedec_ok) {
+            int burst_ok = 1;
+            /* Candidate reads use FASTREAD4B on Macronix.
+             * The reference stays plain READ4B at 1.5MHz. */
+            flash_fast_read = (id[0] == 0xC2);
+            if (!have_ref) {
+                if (!spi_ref_crc32(&ref)) burst_ok = 0;
+                else have_ref = 1;
+            }
+            if (burst_ok && !spi_burst_pair_ok(ref)) burst_ok = 0;
+            if (!burst_ok) {
+                spi_log_burst_unstable(idx);
+                jedec_ok = 0;
+            }
+        }
+        if (id_out) memcpy(id_out, id, 3);
+        if (status_out) *status_out = status;
+        flash_fast_read = saved_fast;
+        if (jedec_ok) return 1;
+        if (idx >= SPI_SPEED_LAST) return 0;
+        idx++;
+    }
+}
+/* `s`/`S`: step 24 -> 12 -> 6 -> 3 -> 1.5 -> 24 and stay
+ * there. 48MHz is CONFIG.INI-only. Burst FAIL does not
+ * step down; T then runs at this speed. */
+static uint8_t spi_speed_next(uint8_t idx){
+    if (idx >= 1u && idx < SPI_SPEED_LAST)
+        return (uint8_t)(idx + 1u);
+    return 1u;
+}
+static void cmd_spi_speed(void){
+    uint8_t next = spi_speed_next(spi_speed_idx);
+    uint8_t id[3] = {0xFF, 0xFF, 0xFF};
+    uint8_t bad[3] = {0xFF, 0xFF, 0xFF};
+    uint8_t status;
+    uint32_t ref = 0;
+    int burst_ok = 0;
+    spi_set_speed(next);
+    spi_speed_manual = 1;
+    spi_mode_update("manual");
+    status = flash_status();
+    if (status != 0xFF && (status & 0x01u)) {
+        flash_wait_wip_clear(300);
+        status = flash_status();
+    }
+    (void)spi_jedec_stable8(id, bad);
+    cdc_puts("[SPI] speed ");
+    cdc_puts(spi_mhz_table[spi_speed_idx]);
+    cdc_puts(" (manual)\r\n");
+    cdc_puts("JEDEC ID: ");
+    cdc_hex8(id[0]); cdc_puts(" ");
+    cdc_hex8(id[1]); cdc_puts(" ");
+    cdc_hex8(id[2]);
+    if (memcmp(id, bad, 3)) {
+        cdc_puts(" sample ");
+        cdc_puts_jedec(bad);
+    }
+    cdc_puts("  Status: ");
+    cdc_hex8(status);
+    cdc_puts("  @");
+    cdc_puts(spi_mhz_table[spi_speed_idx]);
+    cdc_puts("\r\n");
+    if (spi_ref_crc32(&ref) && spi_burst_pair_ok(ref))
+        burst_ok = 1;
+    cdc_puts(burst_ok ? "[SPI] 4KB burst read OK\r\n"
+                      : "[SPI] 4KB burst read FAIL\r\n");
+}
 /* Read len bytes at addr, compare to pattern (or 0xFF if erased=1).
  * Returns -1 on match, else first mismatch offset. */
 static int verify_region(uint32_t addr, uint32_t len, int invert,
@@ -1330,12 +1516,56 @@ static int verify_region(uint32_t addr, uint32_t len, int invert,
         uint8_t want = erased ? 0xFFu
                               : pattern_byte(addr + i, invert);
         if (got != want) {
+            uint8_t saved_idx = spi_speed_idx;
+            uint8_t saved_fast = flash_fast_read;
+            uint8_t slow[4];
+            uint32_t nread, k;
+            int slow_ok = 1;
             flash_cs(0);
+            /* SMCPKG_SUPPORT>>>GrokBuildXXX */
+            /* cdc_puts("  mismatch @+0x");
+             * cdc_hex8((uint8_t)(i >> 8)); cdc_hex8((uint8_t)i);
+             * cdc_puts(" got "); cdc_hex8(got);
+             * cdc_puts(" want "); cdc_hex8(want);
+             * cdc_puts("\r\n");
+             * return (int)i;
+             * A single high-speed byte cannot tell a wiring
+             * glitch (FF->F8 / 00) from a sector that really
+             * did not erase. Re-read 4 bytes at 1.5MHz READ4B.
+             */
+            spi_set_speed(SPI_SPEED_LAST);
+            flash_fast_read = 0;
+            nread = len - i;
+            if (nread > 4u) nread = 4u;
+            spi_timeout = 0;
+            flash_read_cmd(addr + i);
+            for (k = 0; k < nread; k++) {
+                slow[k] = spi1_xfer(0xFF);
+                if (spi_timeout) slow_ok = 0;
+            }
+            flash_cs(0);
+            if (spi_timeout) spi_recover();
+            flash_fast_read = saved_fast;
+            spi_set_speed(saved_idx);
             cdc_puts("  mismatch @+0x");
             cdc_hex8((uint8_t)(i >> 8)); cdc_hex8((uint8_t)i);
             cdc_puts(" got "); cdc_hex8(got);
             cdc_puts(" want "); cdc_hex8(want);
+            if (!slow_ok) {
+                cdc_puts(" @1.5MHz re-read timeout");
+            } else {
+                cdc_puts(" @1.5MHz");
+                for (k = 0; k < nread; k++) {
+                    cdc_puts(" ");
+                    cdc_hex8(slow[k]);
+                }
+                if (slow[0] == want)
+                    cdc_puts(" (1.5MHz matches want: high-speed read glitch)");
+                else
+                    cdc_puts(" (1.5MHz still mismatches: flash content)");
+            }
             cdc_puts("\r\n");
+            /* SMCPKG_SUPPORT<<<GrokBuildYYY */
             return (int)i;
         }
     }
@@ -1360,7 +1590,12 @@ static int program_page(uint32_t addr, int invert){
     return 1;
 }
 static void cmd_test_run(void){
-    cdc_puts("TEST start: sector 0x3FFF000 (last 4KB of 64MB)\r\n");
+    /* SMCPKG_SUPPORT>>>GrokBuildXXX */
+    /* cdc_puts("TEST start: sector 0x3FFF000 (last 4KB of 64MB)\r\n"); */
+    cdc_puts("TEST start: sector 0x3FFF000 (last 4KB of 64MB) @");
+    cdc_puts(spi_mhz_table[spi_speed_idx]);
+    cdc_puts("\r\n");
+    /* SMCPKG_SUPPORT<<<GrokBuildYYY */
     /* SMCPKG_SUPPORT>>>GrokBuildXXX */
     /* flash_wren();
      * cdc_puts("1) WREN + SE4B erase...\r\n");
@@ -1644,18 +1879,38 @@ void cfg_apply_spi_speed(uint8_t cap_mhz){
 }
 
 static const char banner[] =
-    "\r\nCH32V307 v3.19 SPEED single-cable: CDC + MSC drive "
+    /* SMCPKG_SUPPORT>>>GrokBuildXXX */
+    /* "\r\nCH32V307 v3.19 SPEED single-cable: CDC + MSC drive "
+     * "both on this HS port. Drag Flash.rom/Flash.bin "
+     * "to FLASH PROG, eject to verify. "
+     * "i=JEDEC, r=read 16B, m=status, f=finalize, c=config, "
+     * "C=reset config, t/T=test, ?=help.\r\n";
+     */
+    "\r\nCH32V307 v3.20 SPEED single-cable: CDC + MSC drive "
     "both on this HS port. Drag Flash.rom/Flash.bin "
     "to FLASH PROG, eject to verify. "
-    "i=JEDEC, r=read 16B, m=status, f=finalize, c=config, "
+    "i=JEDEC, r=read 16B, s=SPI speed, m=status, f=finalize, c=config, "
     "C=reset config, t/T=test, ?=help.\r\n";
-static const char prompt[] = "ready: i/r/m/f/c/t/? >\r\n";
+    /* SMCPKG_SUPPORT<<<GrokBuildYYY */
+static const char prompt[] =
+    /* "ready: i/r/m/f/c/t/? >\r\n"; */
+    "ready: i/r/s/m/f/c/t/? >\r\n";
 static const char help[] =
-    "i=JEDEC ID+status, r=read 16B @0 (READ4B), m=MSC status, "
-    "t=arm test (warn), T=run erase+write+verify @0x3FFF000, "
+    /* SMCPKG_SUPPORT>>>GrokBuildXXX */
+    /* "i=JEDEC ID+status, r=read 16B @0 (READ4B), m=MSC status, "
+     * "t=arm test (warn), T=run erase+write+verify @0x3FFF000, "
+     * "f=finalize+CRC verify, c=show CONFIG.INI settings, "
+     * "C=reset config defaults, other keys echo. Drag Flash.rom "
+     * "to stream-program, eject to verify.\r\n";
+     */
+    "i=JEDEC ID+status (burst-checked), s=step SPI speed "
+    "(24/12/6/3/1.5), r=read 16B @0, m=MSC status, "
+    "t=arm test (warn), T=run erase+write+verify @0x3FFF000 "
+    "at the active speed, "
     "f=finalize+CRC verify, c=show CONFIG.INI settings, "
     "C=reset config defaults, other keys echo. Drag Flash.rom "
     "to stream-program, eject to verify.\r\n";
+    /* SMCPKG_SUPPORT<<<GrokBuildYYY */
 
 int main(void){
     uint32_t tick = 0, prompt_ms = 0;
@@ -1757,6 +2012,10 @@ int main(void){
                     cdc_puts("[SPI] "); cdc_puts(spi_mode_str);
                     cdc_puts("\r\n");
                     msc_print_status();
+                }
+                else if (c == 's' || c == 'S') {
+                    test_armed = 0;
+                    cmd_spi_speed();
                 }
                 else if (c == 'c') {
                     test_armed = 0;

@@ -1,3 +1,56 @@
+# MSC v3.20（24MHz 連續讀不穩：4KB burst CRC 才鎖速）
+
+實機背景（v3.19，Macronix 64MB `C2 20 1A`，杜邦線 / SOIC clip）：
+
+- `i`：`[SPI] ID OK at 24MHz, 8/8 synced`，
+  `JEDEC ID: C2 20 1A  Status: 00  @24MHz`，`RDSCUR: 00 WPSEL=0`。
+  3-byte RDID 在 24MHz 可以 8/8，不代表 MISO 時序夠跑長讀。
+- `T`（sector `0x3FFF000`）：`status before SE4B 02`（WEL=1），
+  `status after SE4B+10ms 03`（WEL=1、WIP=1，erase 有跑完），
+  接著 `mismatch @+0x0086 got F8 want FF`（另一次 24MHz 是
+  `mismatch @+0x00C8 got 00 want FF`）。擦除是真的，
+  4096-byte 連續讀把 `FF` 讀成 `F8` 或 `00`。
+
+## v3.20 修正
+
+1. **`spi_probe()`**：先在 1.5MHz、`READ4B (0x13)` 對位址 0
+   做 4096-byte streaming CRC32（不另配 RAM buffer）。
+   候選速度從快到慢（24→12→6→3→1.5；CONFIG 若指定 48 才含 48）。
+   JEDEC 8/8 通過後，再用目前的讀指令（Macronix 為
+   `FASTREAD4B`）連續讀兩次。兩次都要沒有 `spi_timeout`、
+   彼此相同、且等於 1.5MHz 參考 CRC，才鎖這個速度。
+   失敗印 `[SPI] 24MHz burst read unstable, stepping down`
+   再降一檔。開機與 `i` 都走這條。`s` 手動選過的速度是
+   上限：`i` 不會再爬回 24MHz；`T` 用當下速度，不重新協商。
+2. **`s` / `S`**：在 24→12→6→3→1.5→24 循環（48MHz 仍只給
+   CONFIG.INI），切速後印 JEDEC ID、status，以及
+   `[SPI] 4KB burst read OK/FAIL`。FAIL 也停在這一檔，
+   方便接著按 `T` 看是線路毛刺還是內容真的不對。
+3. **`verify_region()`**：mismatch 時暫切 1.5MHz `READ4B`
+   重讀 4 bytes，再還原速度與 `flash_fast_read`。
+   1.5MHz 第一個 byte 等於 want 會標
+   `high-speed read glitch`；仍然不同則標 `flash content`。
+
+`Link.ld` 沒改（64KB RAM）。`riscv64-unknown-elf-size`：
+text 45692、data 132、bss 64680（含 2KB `.stack`；
+`.bss` 本體 62632）。`_ebss` = `0x2000F52C`，stack 從
+`0x2000F800` 起，中間 724 bytes。bin 45824 bytes。
+與同一條 toolchain 編的 v3.19 比，`.bss` / `_ebss` 沒有增加。
+`make -C msc` 0 error、0 warning。host_test、ring_test
+`ALL PASS`。sim64 A/B/C/D/E/F/G/H/J/K `failures=0`
+（情境 I 在 v3.19 同樣是 `interval table full`，這次沒動）。
+
+測試：燒 `build/ch32v307-msc-v320.hex`，只插高速口。
+開機 log 若 24MHz 連續讀不穩，應看到
+`[SPI] 24MHz burst read unstable, stepping down`，
+最後停在 burst OK 的速度，而不是只因為 JEDEC 8/8 就留在 24MHz。
+按 `i` 不應把已經降下去的速度無條件拉回 24MHz。
+`s` 可逐檔看 `4KB burst read OK/FAIL`。再 `t`/`T`：
+若仍 mismatch，同一行要有 `@1.5MHz` 重讀；
+1.5MHz 為 `FF` 就是高速讀毛刺，1.5MHz 也不是 `FF` 才是內容没擦掉。
+
+---
+
 # MSC v3.19（64MB 寫入保護解鎖 + recovery 不再把 status 00 當 WIP + CRC 雙向合併）
 
 實機背景（PR #1 之後，Macronix `C2 20 1A`，CH32V307）：
