@@ -1352,7 +1352,10 @@ static int prog_prepare_once(void){
     if (prog_prepare_done) return 1;
     prog_prepare_done = 1;
     if (!prog_flash_prepare()) {
-        prog_set_error("SPI ID unstable at 6MHz, refused");
+        /* SMCPKG_SUPPORT>>>GrokBuildXXX */
+        /* prog_set_error("SPI ID unstable at 6MHz, refused"); */
+        prog_set_error("SPI ID unstable at slowest clock, refused");
+        /* SMCPKG_SUPPORT<<<GrokBuildYYY */
         return 0;
     }
     return 1;
