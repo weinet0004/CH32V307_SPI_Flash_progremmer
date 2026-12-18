@@ -1,5 +1,5 @@
 # CH32V307 v3.18: USBHS composite MSC+CDC single cable - clang/lld locally, GCC auto-detect for CI
-TARGET := ch32v307-msc-v318
+TARGET := ch32v307-msc-v319
 BUILD  := build
 SRCS := src/main.c src/msc.c src/usbhs_device.c src/usbhs_desc.c \
         vendor/src/system_ch32v30x.c vendor/src/ch32v30x_rcc.c \

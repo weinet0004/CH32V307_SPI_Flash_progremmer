@@ -278,7 +278,9 @@ static void cdc_hex8(uint8_t v){
 }
 
 static uint8_t flash_status(void); /* defined below */
+static uint8_t flash_rdscur(void);
 static int flash_wait_wip_clear(uint32_t timeout_ms);
+static int flash_unlock_protection(const uint8_t id[3]);
 /* v3.15: chip mode reset. Hardware 2026-12-18 v3.14:
  * 'i' consistently read JEDEC 00 00 14, live re-read
  * sample 02 00 10 -- shifted-looking garbage vs the real
@@ -603,22 +605,45 @@ static void spi_negotiate_boot(uint8_t cap_mhz){
 /* Status 00 is ambiguous: a healthy idle NOR often reports
  * 0x00, and so does MISO stuck low. Confirm 0x00 with RDID
  * before treating it as idle. FF with WIP set is not idle. */
-static int flash_status_means_idle(uint8_t st){
+/* 1 = idle. Status 0x00 is idle only when RDID is a real
+ * reply. id_out / why describe a failed 0x00 check so
+ * recovery can log the RDID bytes instead of "WIP STUCK". */
+static int flash_status_idle_check(uint8_t st, uint8_t id_out[3],
+                                   const char **why){
     uint8_t id[3];
-    if (st & 0x01u) return 0;
+    if (why) *why = 0;
+    if (st & 0x01u) {
+        if (why) *why = (st == 0xFFu) ? "status FF" : "WIP=1";
+        return 0;
+    }
     if (st != 0x00u) return 1;
     spi_timeout = 0;
     spi_read_jedec(id);
-    if (spi_timeout) return 0;
+    if (id_out) {
+        id_out[0] = id[0];
+        id_out[1] = id[1];
+        id_out[2] = id[2];
+    }
+    if (spi_timeout) {
+        if (why) *why = "spi_timeout";
+        return 0;
+    }
     /* SMCPKG_SUPPORT>>>GrokBuildXXX */
     /* (st & 0x01) == 0 treated three 0x00 samples as idle,
      * which is exactly MISO stuck low. */
-    if (id[0] == 0x00 && id[1] == 0x00 && id[2] == 0x00)
+    if (id[0] == 0x00 && id[1] == 0x00 && id[2] == 0x00) {
+        if (why) *why = "RDID 00 00 00";
         return 0;   /* MISO stuck low */
-    if (id[0] == 0xFF && id[1] == 0xFF && id[2] == 0xFF)
+    }
+    if (id[0] == 0xFF && id[1] == 0xFF && id[2] == 0xFF) {
+        if (why) *why = "RDID FF FF FF";
         return 0;   /* status glitch; chip ignored RDID */
+    }
     /* SMCPKG_SUPPORT<<<GrokBuildYYY */
     return 1;
+}
+static int flash_status_means_idle(uint8_t st){
+    return flash_status_idle_check(st, 0, 0);
 }
 static int flash_wait_wip_clear(uint32_t timeout_ms){
     /* v3.17: require 3 consecutive WIP=0 status reads 1ms
@@ -664,7 +689,15 @@ int prog_flash_prepare(void){
             cdc_puts(" @");
             cdc_puts(spi_mhz_table[spi_speed_idx]);
             cdc_puts(" (8/8)\r\n");
+            /* SMCPKG_SUPPORT>>>GrokBuildXXX */
+            /* return 1; */
+            if (!flash_unlock_protection(id)) {
+                cdc_puts("[SPI] protection unlock failed -- "
+                         "refusing to program\r\n");
+                return 0;
+            }
             return 1;
+            /* SMCPKG_SUPPORT<<<GrokBuildYYY */
         }
         /* SMCPKG_SUPPORT>>>GrokBuildXXX */
         /* if (stable && !boot_id_stable && spi_speed_idx == 3) { */
@@ -684,7 +717,15 @@ int prog_flash_prepare(void){
             cdc_puts(" @");
             cdc_puts(spi_mhz_table[spi_speed_idx]);
             cdc_puts(" (8/8, late ID)\r\n");
+            /* SMCPKG_SUPPORT>>>GrokBuildXXX */
+            /* return 1; */
+            if (!flash_unlock_protection(id)) {
+                cdc_puts("[SPI] protection unlock failed -- "
+                         "refusing to program\r\n");
+                return 0;
+            }
             return 1;
+            /* SMCPKG_SUPPORT<<<GrokBuildYYY */
         }
         cdc_puts("[SPI] pre-program ID unstable @");
         cdc_puts(spi_mhz_table[spi_speed_idx]);
@@ -748,6 +789,9 @@ int prog_flash_speed_drop(void){
  * sector; 0 = still dead, caller fails the run. */
 int prog_flash_recover(void){
     int stage;
+    uint32_t busy_budget = 3000u; /* genuine WIP only; not the
+                                   * stuck-00 poll */
+
     /* v3.17 redesign. Hardware 2026-12-18 v3.16: error at
      * 24MHz -> drop 12MHz -> recovered; error at 12MHz
      * (offset 1048576) -> drop 6MHz -> recovery ID sample
@@ -768,29 +812,54 @@ int prog_flash_recover(void){
     /* SMCPKG_SUPPORT>>>GrokBuildXXX */
     /* if (spi_speed_idx < 3) {
      *     spi_set_speed(3);
+     * v3.17 then jumped straight to the 6MHz floor:
+     * if (spi_speed_idx < SPI_SPEED_PROG_FLOOR) {
+     *     spi_set_speed(SPI_SPEED_PROG_FLOOR);
+     *     cdc_puts("[SPI] recovery: dropping to 6MHz\r\n");
+     *     spi_mode_update("recovery at floor");
+     * }
+     * and polled 5s x 3 stages. status 00 that failed the
+     * idle check (RDID 00/FF or spi_timeout) kept wip_clear
+     * at 0, so `if (!wip_clear) continue` skipped
+     * flash_chip_reset for every stage: 15s of "WIP STUCK"
+     * with WIP clear in the status byte. USBSTOR can bus-
+     * reset a copy blocked that long.
      */
     if (spi_speed_idx < SPI_SPEED_PROG_FLOOR) {
-        spi_set_speed(SPI_SPEED_PROG_FLOOR);
-    /* SMCPKG_SUPPORT<<<GrokBuildYYY */
-        cdc_puts("[SPI] recovery: dropping to 6MHz\r\n");
-        spi_mode_update("recovery at floor");
+        spi_set_speed((uint8_t)(spi_speed_idx + 1u));
+        cdc_puts("[SPI] recovery: dropping to ");
+        cdc_puts(spi_mhz_table[spi_speed_idx]);
+        cdc_puts("\r\n");
+        spi_mode_update("recovery dropped one step");
+    } else {
+        cdc_puts("[SPI] recovery: staying at ");
+        cdc_puts(spi_mhz_table[spi_speed_idx]);
+        cdc_puts("\r\n");
+        spi_mode_update("recovery in place");
     }
+    /* SMCPKG_SUPPORT<<<GrokBuildYYY */
     spi_recover();
     for (stage = 0; stage < 3; stage++) {
-        uint8_t id[3], bad[3], st = 0xFF;
+        uint8_t id[3], bad[3], st = 0xFF, rdid[3];
+        const char *why = 0;
         uint32_t waited = 0;
-        int clear_streak = 0, wip_clear = 0;
-        while (waited < 5000u) {
+        int clear_streak = 0, wip_clear = 0, genuine_busy = 0;
+        rdid[0] = rdid[1] = rdid[2] = 0;
+        for (;;) {
             st = flash_status();
-            /* SMCPKG_SUPPORT>>>GrokBuildXXX */
-            /* if ((st & 0x01u) == 0) { */
-            if (flash_status_means_idle(st)) {
-            /* SMCPKG_SUPPORT<<<GrokBuildYYY */
+            /* Genuine WIP is bit0 set and the byte not FF.
+             * FF is MISO high / no chip. 00 with a bad RDID
+             * is a stuck bus, not a busy erase. */
+            genuine_busy = (st != 0xFFu) && ((st & 0x01u) != 0);
+            if (flash_status_idle_check(st, rdid, &why)) {
+                why = 0;
                 if (++clear_streak >= 3) { wip_clear = 1; break; }
             } else {
                 clear_streak = 0;
+                if (!genuine_busy) break;
             }
-            if (waited && (waited % 1000u) == 0) {
+            if (waited >= 2000u || busy_budget < 10u) break;
+            if (genuine_busy && waited && (waited % 500u) == 0) {
                 cdc_puts("[SPI] recovery: waiting WIP, "
                          "status ");
                 cdc_hex8(st);
@@ -800,18 +869,39 @@ int prog_flash_recover(void){
             }
             Delay_Ms(10);
             waited += 10u;
+            busy_budget -= 10u;
         }
         cdc_puts("[SPI] recovery stage ");
         cdc_puts_u32((uint32_t)stage + 1);
         cdc_puts(": status ");
         cdc_hex8(st);
-        cdc_puts(wip_clear ? " WIP clear" : " WIP STUCK");
+        if (wip_clear) cdc_puts(" WIP clear");
+        else if (genuine_busy) cdc_puts(" WIP=1");
+        else cdc_puts(" bus stuck");
         cdc_puts(" after ");
         cdc_puts_u32(waited);
         cdc_puts("ms @");
         cdc_puts(spi_mhz_table[spi_speed_idx]);
+        if (!wip_clear && !genuine_busy && st == 0x00u) {
+            cdc_puts(", RDID ");
+            cdc_puts_jedec(rdid);
+            cdc_puts(" (");
+            cdc_puts(why ? why : "not idle");
+            cdc_puts(")");
+        } else if (!wip_clear && !genuine_busy && why) {
+            cdc_puts(" (");
+            cdc_puts(why);
+            cdc_puts(")");
+        }
         cdc_puts("\r\n");
-        if (!wip_clear) continue;   /* never reset busy chip */
+        if (genuine_busy && !wip_clear)
+            continue;   /* never reset a chip reporting WIP */
+        if (!wip_clear) {
+            cdc_puts("[SPI] recovery: bus not busy, reset now\r\n");
+            spi_recover();
+            if (!flash_chip_reset()) spi_recover();
+            Delay_Ms(20);
+        }
         if (spi_jedec_stable8(id, bad) &&
             (!boot_id_stable || !memcmp(id, boot_jedec_id, 3))) {
             cdc_puts("[SPI] recovered, ID ");
@@ -819,7 +909,7 @@ int prog_flash_recover(void){
             cdc_puts(" @");
             cdc_puts(spi_mhz_table[spi_speed_idx]);
             cdc_puts("\r\n");
-            spi_mode_update("recovered at floor");
+            spi_mode_update("recovered");
             return 1;
         }
         cdc_puts("[SPI] recovery stage ");
@@ -831,12 +921,19 @@ int prog_flash_recover(void){
         cdc_puts(" @");
         cdc_puts(spi_mhz_table[spi_speed_idx]);
         cdc_puts("\r\n");
-        if (stage < 2) {
+        /* SMCPKG_SUPPORT>>>GrokBuildXXX */
+        /* if (stage < 2) {
+         * A stuck bus already reset above. Resetting again
+         * on that path doubled the stall, and the old
+         * condition ran even when WIP was not proven clear.
+         */
+        if (wip_clear && stage < 2) {
             /* WIP proven clear above: reset is safe now. */
             flash_chip_reset();
             Delay_Ms(stage == 0 ? 100u : 300u);
             spi_recover();
         }
+        /* SMCPKG_SUPPORT<<<GrokBuildYYY */
     }
     cdc_puts("[SPI] recovery FAILED, ID still unstable "
              "(last status ");
@@ -1027,6 +1124,14 @@ static void cmd_jedec_id(void){
     cdc_puts("  @");
     cdc_puts(spi_mhz_table[spi_speed_idx]);
     cdc_puts("\r\n");
+    /* SMCPKG_SUPPORT>>>GrokBuildXXX */
+    if (id[0] == 0xC2) {
+        uint8_t scur = flash_rdscur();
+        cdc_puts("RDSCUR: ");
+        cdc_hex8(scur);
+        cdc_puts((scur & 0x80u) ? " WPSEL=1\r\n" : " WPSEL=0\r\n");
+    }
+    /* SMCPKG_SUPPORT<<<GrokBuildYYY */
     if (!ok && id[0] == 0xFF && id[1] == 0xFF && id[2] == 0xFF)
         cdc_puts("FF FF FF at all speeds = no chip responding: check CS/SCK/MISO/MOSI, VCC 3.3V, WP#/HOLD# high, replug.\r\n");
     else if (!ok && id[0] == 0x00 && id[1] == 0x00 && id[2] == 0x00)
@@ -1086,11 +1191,107 @@ static uint8_t flash_status(void){
     flash_cs(0);
     return st;
 }
-static void flash_wren(void){
+static uint8_t flash_rdscur(void){
+    uint8_t v;
     flash_cs(1);
-    spi1_xfer(0x06);
+    spi1_xfer(0x2B);   /* RDSCUR */
+    v = spi1_xfer(0xFF);
     flash_cs(0);
-    red_toggle();
+    return v;
+}
+/* BP0..BP3 sit in status bits 2..5 on Macronix and on
+ * the usual NOR layout. WEL is bit 1. WPSEL is security
+ * bit 7 (Macronix individual block lock, OTP). */
+#define FLASH_SR_BP_MASK 0x3Cu
+#define FLASH_SCUR_WPSEL 0x80u
+static int flash_wren(void){
+    int attempt;
+    /* SMCPKG_SUPPORT>>>GrokBuildXXX */
+    /* flash_cs(1);
+     * spi1_xfer(0x06);
+     * flash_cs(0);
+     * red_toggle();
+     * No WEL check: SE4B/PP4B were issued even when the
+     * chip ignored 0x06, and the test reported "erase done".
+     */
+    for (attempt = 0; attempt < 3; attempt++) {
+        uint8_t st;
+        flash_cs(1);
+        spi1_xfer(0x06);
+        flash_cs(0);
+        red_toggle();
+        st = flash_status();
+        if (st & 0x02u) return 1;
+        Delay_Us(50);
+    }
+    cdc_puts("[SPI] WEL failed to latch, status ");
+    cdc_hex8(flash_status());
+    cdc_puts("\r\n");
+    return 0;
+    /* SMCPKG_SUPPORT<<<GrokBuildYYY */
+}
+static int flash_unlock_protection(const uint8_t id[3]){
+    uint8_t st = flash_status();
+    cdc_puts("[SPI] protection status ");
+    cdc_hex8(st);
+    cdc_puts("\r\n");
+    if (st != 0xFFu && (st & FLASH_SR_BP_MASK)) {
+        uint8_t want = (uint8_t)(st & (uint8_t)~FLASH_SR_BP_MASK);
+        uint8_t after;
+        cdc_puts("[SPI] BP set, WRSR ");
+        cdc_hex8(st);
+        cdc_puts(" -> ");
+        cdc_hex8(want);
+        cdc_puts("\r\n");
+        if (!flash_wren()) return 0;
+        flash_cs(1);
+        spi1_xfer(0x01);   /* WRSR */
+        spi1_xfer(want);
+        flash_cs(0);
+        if (!flash_wait_wip_clear(500)) {
+            cdc_puts("[SPI] WRSR WIP timeout, status ");
+            cdc_hex8(flash_status());
+            cdc_puts("\r\n");
+            return 0;
+        }
+        after = flash_status();
+        cdc_puts("[SPI] status after WRSR ");
+        cdc_hex8(after);
+        cdc_puts("\r\n");
+        if (after & FLASH_SR_BP_MASK) {
+            cdc_puts("[SPI] BP still set after WRSR\r\n");
+            return 0;
+        }
+    }
+    if (id && id[0] == 0xC2) {
+        uint8_t scur = flash_rdscur();
+        cdc_puts("[SPI] RDSCUR ");
+        cdc_hex8(scur);
+        cdc_puts((scur & FLASH_SCUR_WPSEL) ? " WPSEL=1\r\n"
+                                           : " WPSEL=0\r\n");
+        /* 0xFF is MISO high, not WPSEL. WPSEL stays set
+         * (OTP); GBULK clears the power-up dynamic locks
+         * that leave RDSR at 0x00 while every block is
+         * locked. */
+        if (scur != 0xFFu && (scur & FLASH_SCUR_WPSEL)) {
+            cdc_puts("[SPI] individual block lock, "
+                     "WREN+GBULK\r\n");
+            if (!flash_wren()) return 0;
+            flash_cmd1(0x98);   /* GBULK */
+            if (!flash_wait_wip_clear(1000)) {
+                cdc_puts("[SPI] GBULK WIP timeout, status ");
+                cdc_hex8(flash_status());
+                cdc_puts("\r\n");
+                return 0;
+            }
+            cdc_puts("[SPI] GBULK done, status ");
+            cdc_hex8(flash_status());
+            cdc_puts(" RDSCUR ");
+            cdc_hex8(flash_rdscur());
+            cdc_puts("\r\n");
+        }
+    }
+    return 1;
 }
 /* Poll WIP until clear. Page program typ 0.25ms: polling
  * every 1ms (v2) added ~0.5ms/page average = ~2min over a
@@ -1142,22 +1343,54 @@ static int verify_region(uint32_t addr, uint32_t len, int invert,
     red_toggle();
     return -1;
 }
-static void program_page(uint32_t addr, int invert){
+static int program_page(uint32_t addr, int invert){
     uint32_t i;
-    flash_wren();
+    /* SMCPKG_SUPPORT>>>GrokBuildXXX */
+    /* flash_wren(); */
+    if (!flash_wren()) {
+        cdc_puts("FAIL: WEL not set before PP4B\r\n");
+        return 0;
+    }
+    /* SMCPKG_SUPPORT<<<GrokBuildYYY */
     flash_cmd_addr(0x12, addr);   /* PP4B */
     for (i = 0; i < 256; i++)
         spi1_xfer(pattern_byte(addr + i, invert));
     flash_cs(0);
     red_toggle();
+    return 1;
 }
 static void cmd_test_run(void){
     cdc_puts("TEST start: sector 0x3FFF000 (last 4KB of 64MB)\r\n");
-    flash_wren();
+    /* SMCPKG_SUPPORT>>>GrokBuildXXX */
+    /* flash_wren();
+     * cdc_puts("1) WREN + SE4B erase...\r\n");
+     * flash_cmd_addr(0x21, TEST_ADDR);
+     * flash_cs(0);
+     * red_toggle();
+     * No Delay_Ms(10) and no WEL check: a protected sector
+     * never set WIP, the wait returned immediately, and
+     * verify reported "sector not erased" (got 00).
+     */
+    if (!flash_unlock_protection(boot_jedec_id)) {
+        cdc_puts("FAIL: flash protection unlock\r\n");
+        return;
+    }
+    if (!flash_wren()) {
+        cdc_puts("FAIL: WEL not set before SE4B\r\n");
+        return;
+    }
     cdc_puts("1) WREN + SE4B erase...\r\n");
+    cdc_puts("[SPI] status before SE4B ");
+    cdc_hex8(flash_status());
+    cdc_puts("\r\n");
     flash_cmd_addr(0x21, TEST_ADDR);  /* SE4B */
     flash_cs(0);
     red_toggle();
+    Delay_Ms(10);   /* same minimum as prog_flash_erase4k */
+    cdc_puts("[SPI] status after SE4B+10ms ");
+    cdc_hex8(flash_status());
+    cdc_puts("\r\n");
+    /* SMCPKG_SUPPORT<<<GrokBuildYYY */
     if (!flash_wait_ready(2000)) {
         cdc_puts("FAIL: erase WIP timeout (2s)\r\n");
         return;
@@ -1168,7 +1401,7 @@ static void cmd_test_run(void){
         return;
     }
     cdc_puts("3) erased OK, program page0 pattern...\r\n");
-    program_page(TEST_ADDR, 0);
+    if (!program_page(TEST_ADDR, 0)) return;
     if (!flash_wait_ready(1000)) {
         cdc_puts("FAIL: program WIP timeout (1s)\r\n");
         return;
@@ -1179,7 +1412,7 @@ static void cmd_test_run(void){
         return;
     }
     cdc_puts("5) page0 OK, program page1 inverted @+0x100...\r\n");
-    program_page(TEST_ADDR + 0x100u, 1);
+    if (!program_page(TEST_ADDR + 0x100u, 1)) return;
     if (!flash_wait_ready(1000)) {
         cdc_puts("FAIL: program WIP timeout (1s)\r\n");
         return;
@@ -1213,7 +1446,10 @@ void msc_led_result(int pass){ led_result = pass; }
 int prog_flash_erase4k(uint32_t addr){
     int ok;
     spi_timeout = 0;
-    flash_wren();
+    /* SMCPKG_SUPPORT>>>GrokBuildXXX */
+    /* flash_wren(); */
+    if (!flash_wren()) { spi_recover(); return 0; }
+    /* SMCPKG_SUPPORT<<<GrokBuildYYY */
     flash_cmd_addr(0x21, addr);       /* SE4B */
     flash_cs(0);
     Delay_Ms(10);   /* v3.17: sector erase cannot finish
@@ -1225,7 +1461,10 @@ int prog_flash_erase4k(uint32_t addr){
 int prog_flash_erase64k(uint32_t addr){
     int ok;
     spi_timeout = 0;
-    flash_wren();
+    /* SMCPKG_SUPPORT>>>GrokBuildXXX */
+    /* flash_wren(); */
+    if (!flash_wren()) { spi_recover(); return 0; }
+    /* SMCPKG_SUPPORT<<<GrokBuildYYY */
     flash_cmd_addr(0xDC, addr);       /* BE4B 64KB */
     flash_cs(0);
     Delay_Ms(100);  /* v3.17: 64KB erase typ 0.28s; a WIP
@@ -1239,7 +1478,10 @@ int prog_flash_program(uint32_t addr, const uint8_t *buf,
     uint32_t i;
     int ok;
     spi_timeout = 0;
-    flash_wren();
+    /* SMCPKG_SUPPORT>>>GrokBuildXXX */
+    /* flash_wren(); */
+    if (!flash_wren()) { spi_recover(); return 0; }
+    /* SMCPKG_SUPPORT<<<GrokBuildYYY */
     flash_cmd_addr(0x12, addr);       /* PP4B */
     for (i = 0; i < len; i++) spi1_xfer(buf[i]);
     flash_cs(0);
@@ -1402,7 +1644,7 @@ void cfg_apply_spi_speed(uint8_t cap_mhz){
 }
 
 static const char banner[] =
-    "\r\nCH32V307 v3.18 SPEED single-cable: CDC + MSC drive "
+    "\r\nCH32V307 v3.19 SPEED single-cable: CDC + MSC drive "
     "both on this HS port. Drag Flash.rom/Flash.bin "
     "to FLASH PROG, eject to verify. "
     "i=JEDEC, r=read 16B, m=status, f=finalize, c=config, "

@@ -1,3 +1,66 @@
+# MSC v3.19（64MB 寫入保護解鎖 + recovery 不再把 status 00 當 WIP + CRC 雙向合併）
+
+實機背景（PR #1 之後，Macronix `C2 20 1A`，CH32V307）：
+
+- `i` 在 24MHz 成功：`[SPI] ID OK at 24MHz, 8/8 synced`，
+  `JEDEC ID: C2 20 1A Status: 00 @24MHz`。Status `00` 表示
+  SR 的 BP 位是 0，但 Macronix 若 `RDSCUR` 的 `WPSEL`（bit 7）
+  為 1，上電後每個 block 仍被 Dynamic Protection 鎖住，erase
+  會被忽略。
+- `t`/`T` 在 `0x3FFF000`、24MHz：印了 erase done，接著
+  `mismatch @+0x00C8 got 00 want FF`、`FAIL: sector not erased`。
+  前 0xC8 bytes 已是 FF，所以是「指令沒真正擦到」或等待太早
+  結束，不是整段讀成 00。
+- 1.5MHz 拖 64MB，`offset=3072`：attempt 1 在 20ms 內
+  `status 00 WIP clear` 並 recovered；attempt 2 起
+  `status 00` 但 RDID 不是合法 ID，`flash_status_means_idle`
+  回 0，`if (!wip_clear) continue` 跳過 reset，3 段各等
+  5000ms（共 15s）印 `WIP STUCK`，最後
+  `page program timeout (recovery failed)`。
+
+## v3.19 修正
+
+1. **解鎖與 WEL**：`prog_flash_prepare()` 與 `cmd_test_run()`
+   在擦除/燒錄前看 Status Register bit 2..5。有 BP 就
+   `WREN + WRSR` 清掉並等 WIP，前後都印 status。
+   Macronix（`id[0]==0xC2`）再讀 `RDSCUR (0x2B)`；`WPSEL`
+   為 1 且不是 `0xFF` 時送 `WREN + GBULK (0x98)`。`i` 與
+   測試路徑都會印 `RDSCUR` / `WPSEL`。`flash_wren()` 送
+   `0x06` 後確認 WEL（bit 1），最多 3 次，失敗就回 0，
+   erase/program 不會默默送出。`cmd_test_run()` 的 SE4B
+   後加與 `prog_flash_erase4k()` 相同的 `Delay_Ms(10)`。
+2. **Recovery**：`status` bit0 為 1 且不是 `0xFF` 才算真的
+   busy，這段最多合計等 3 秒，且不 reset。`status 00`
+   配上 RDID `00 00 00` / `FF FF FF` 或 `spi_timeout`
+   會印 RDID 與原因，立刻 `spi_recover()` +
+   `flash_chip_reset()`，不再 15 秒空等。速度每次只降
+   一級（24→12、12→6），已在 6MHz 或更慢（含這次的
+   1.5MHz）就停在原速度。真的 WIP=1 仍不 reset。
+3. **CRC tree**：`prog_crc_insert()` 在 sector 補上兩個
+   node 中間的缺口時，兩邊都合併並釋放 slot。
+   `host_test` 覆蓋右併、左併，以及 96 個孤立 sector
+   補一個缺口後還能再插入。
+4. **RAM**：`Link.ld` 維持 64KB RAM / 252KB FLASH。
+   沒有把 RAM 改成 128KB（那要先燒 User Option Bytes，
+   否則預設 64KB 的板子會 HardFault）。reorder window
+   仍是 32 sector。
+
+驗證：`make -C msc` 零 warning（text 64404、data 2168、
+bss 62628）；`_ebss` 在 `0x2000F51C`，stack 從
+`0x2000F800` 起，中間 740 bytes，沒有疊到 2KB stack；
+bin 64528 bytes，低於 252KB。host_test `ALL PASS`
+（含 gap-bridge）；ring_test `ALL PASS`；sim64
+A/B/D/E/F/G/H/J/K `failures=0`。未上實體板。
+
+測試：燒 v3.19、只插高速口。先 `i`，應看到
+`JEDEC ID: C2 20 1A` 與 `RDSCUR: .. WPSEL=0/1`。
+再 `t`/`T`。若 WPSEL=1，log 應有 `WREN+GBULK`，erase
+後不應再 `sector not erased`。然後拖 64MB。若再失敗，
+recovery 應在數百毫秒內印 `bus stuck` 與 RDID bytes，
+而不是三段 `WIP STUCK after 5000ms`。
+
+---
+
 # MSC v3.17（recovery 不再 reset busy 晶片 + WIP 防 glitch + persist 修復，未上實體板驗證）
 
 實機背景（2026-12-18 v3.16）：24MHz 在 offset 2560

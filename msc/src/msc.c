@@ -259,7 +259,7 @@ static void ep_in_nak(void){
 
 /* ---- generated file contents ---- */
 static const char readme_text[] =
-    "CH32V307 SPI FLASH PROGRAMMER (MSC v3.17 HS, STREAMING)\r\n"
+    "CH32V307 SPI FLASH PROGRAMMER (MSC v3.19 HS, STREAMING)\r\n"
     "\r\n"
     "Drag Flash.rom or Flash.bin onto this drive: it is\r\n"
     "erased/programmed to the SPI flash as it arrives\r\n"
@@ -303,6 +303,11 @@ static void st_duration(uint8_t *buf, uint32_t ms){
 }
 #define PROG_MAX_BYTES   (64u * 1024u * 1024u)
 #define PROG_BLOCK       4096u
+/* 32*512B. Growing this for a 64MB Windows reorder would
+ * push BSS into the 2KB stack: Link.ld RAM stays 64K
+ * because a 128K script HardFaults unless the board's
+ * User Option Bytes are reflashed. Out-of-order coverage
+ * is prog_crc_insert coalescing both neighbors. */
 #define PROG_WINDOW_SECTORS 32u          /* 16KB reorder window */
 #define PROG_INTERVALS   96u   /* v3.12: 64->96, RAM from
                                * the removed rewrite table */
@@ -1304,9 +1309,40 @@ static int prog_interval_add(uint32_t start){
     prog_interval_count++;
     return 1;
 }
+/* SMCPKG_SUPPORT>>>GrokBuildXXX */
+/* static void prog_crc_insert(uint32_t start_sec, uint32_t crc){ */
+#ifdef MSC_HOST_TEST
+void prog_crc_insert(uint32_t start_sec, uint32_t crc){
+#else
 static void prog_crc_insert(uint32_t start_sec, uint32_t crc){
-    uint32_t i;
-    /* merge with adjacent node if any */
+#endif
+/* SMCPKG_SUPPORT<<<GrokBuildYYY */
+    uint32_t i, host;
+    /* SMCPKG_SUPPORT>>>GrokBuildXXX */
+    /* Merging one neighbor and returning left the other
+     * neighbor in its own slot. A sector that fills the gap
+     * between [A..sec-1] and [sec+1..B] must fold both,
+     * or a 64MB out-of-order copy exhausts the 96 nodes.
+     * for (i = 0; i < PROG_CRC_NODES; i++) {
+     *     if (!prog_crc_nodes[i].valid) continue;
+     *     if (prog_crc_nodes[i].start + prog_crc_nodes[i].len ==
+     *         start_sec) {
+     *         prog_crc_nodes[i].crc = crc32_combine_(
+     *             prog_crc_nodes[i].crc, crc, SECTOR_SIZE);
+     *         prog_crc_nodes[i].len++;
+     *         return;
+     *     }
+     *     if (start_sec + 1 == prog_crc_nodes[i].start) {
+     *         prog_crc_nodes[i].crc = crc32_combine_(
+     *             crc, prog_crc_nodes[i].crc,
+     *             prog_crc_nodes[i].len * SECTOR_SIZE);
+     *         prog_crc_nodes[i].start = start_sec;
+     *         prog_crc_nodes[i].len++;
+     *         return;
+     *     }
+     * }
+     */
+    host = PROG_CRC_NODES;
     for (i = 0; i < PROG_CRC_NODES; i++) {
         if (!prog_crc_nodes[i].valid) continue;
         if (prog_crc_nodes[i].start + prog_crc_nodes[i].len ==
@@ -1314,7 +1350,8 @@ static void prog_crc_insert(uint32_t start_sec, uint32_t crc){
             prog_crc_nodes[i].crc = crc32_combine_(
                 prog_crc_nodes[i].crc, crc, SECTOR_SIZE);
             prog_crc_nodes[i].len++;
-            return;
+            host = i;
+            break;
         }
         if (start_sec + 1 == prog_crc_nodes[i].start) {
             prog_crc_nodes[i].crc = crc32_combine_(
@@ -1322,20 +1359,78 @@ static void prog_crc_insert(uint32_t start_sec, uint32_t crc){
                 prog_crc_nodes[i].len * SECTOR_SIZE);
             prog_crc_nodes[i].start = start_sec;
             prog_crc_nodes[i].len++;
-            return;
+            host = i;
+            break;
         }
     }
+    if (host == PROG_CRC_NODES) {
+        for (i = 0; i < PROG_CRC_NODES; i++) {
+            if (!prog_crc_nodes[i].valid) {
+                prog_crc_nodes[i].valid = 1;
+                prog_crc_nodes[i].start = start_sec;
+                prog_crc_nodes[i].len = 1;
+                prog_crc_nodes[i].crc = crc;
+                return;
+            }
+        }
+        prog_crc_invalid = 1;            /* tree full */
+        return;
+    }
+    /* Nodes are unsorted, so the other neighbor can sit in
+     * any slot. One sector bridges at most one extra node. */
     for (i = 0; i < PROG_CRC_NODES; i++) {
-        if (!prog_crc_nodes[i].valid) {
-            prog_crc_nodes[i].valid = 1;
-            prog_crc_nodes[i].start = start_sec;
-            prog_crc_nodes[i].len = 1;
-            prog_crc_nodes[i].crc = crc;
+        if (i == host || !prog_crc_nodes[i].valid) continue;
+        if (prog_crc_nodes[host].start +
+            prog_crc_nodes[host].len ==
+            prog_crc_nodes[i].start) {
+            prog_crc_nodes[host].crc = crc32_combine_(
+                prog_crc_nodes[host].crc,
+                prog_crc_nodes[i].crc,
+                prog_crc_nodes[i].len * SECTOR_SIZE);
+            prog_crc_nodes[host].len += prog_crc_nodes[i].len;
+            prog_crc_nodes[i].valid = 0;
+            return;
+        }
+        if (prog_crc_nodes[i].start + prog_crc_nodes[i].len ==
+            prog_crc_nodes[host].start) {
+            prog_crc_nodes[host].crc = crc32_combine_(
+                prog_crc_nodes[i].crc,
+                prog_crc_nodes[host].crc,
+                prog_crc_nodes[host].len * SECTOR_SIZE);
+            prog_crc_nodes[host].start = prog_crc_nodes[i].start;
+            prog_crc_nodes[host].len += prog_crc_nodes[i].len;
+            prog_crc_nodes[i].valid = 0;
             return;
         }
     }
-    prog_crc_invalid = 1;                /* tree full */
+    /* SMCPKG_SUPPORT<<<GrokBuildYYY */
 }
+#ifdef MSC_HOST_TEST
+void msc_test_crc_reset(void){
+    memset(prog_crc_nodes, 0, sizeof(prog_crc_nodes));
+    prog_crc_invalid = 0;
+}
+int msc_test_crc_invalid(void){ return prog_crc_invalid; }
+unsigned msc_test_crc_count(void){
+    unsigned n = 0;
+    uint32_t i;
+    for (i = 0; i < PROG_CRC_NODES; i++)
+        if (prog_crc_nodes[i].valid) n++;
+    return n;
+}
+int msc_test_crc_only(uint32_t *start, uint32_t *len, uint32_t *crc){
+    uint32_t i;
+    unsigned n = 0;
+    for (i = 0; i < PROG_CRC_NODES; i++) {
+        if (!prog_crc_nodes[i].valid) continue;
+        n++;
+        if (start) *start = prog_crc_nodes[i].start;
+        if (len) *len = prog_crc_nodes[i].len;
+        if (crc) *crc = prog_crc_nodes[i].crc;
+    }
+    return n == 1;
+}
+#endif
 static int prog_block_erased(uint32_t block){
     return (prog_erased_map[block >> 3] >> (block & 7u)) & 1u;
 }

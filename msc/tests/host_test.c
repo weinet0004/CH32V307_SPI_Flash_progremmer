@@ -120,6 +120,11 @@ void cfg_apply_drive(uint8_t drive_low){
 
 void Delay_Us(uint32_t n){ (void)n; }
 uint32_t msc_now_ms(void){ return fake_ms; }
+void prog_crc_insert(uint32_t start_sec, uint32_t crc);
+void msc_test_crc_reset(void);
+int msc_test_crc_invalid(void);
+unsigned msc_test_crc_count(void);
+int msc_test_crc_only(uint32_t *start, uint32_t *len, uint32_t *crc);
 
 /* Poll until state settles: simulate EP5 IN completion each tick. */
 static void pump(int ticks){
@@ -1305,6 +1310,49 @@ int main(void){
         persist_rc = 1;
         msc_config_reset();
         msc_on_bus_reset();
+    }
+    /* Gap between two CRC nodes: inserting the missing sector
+     * must coalesce BOTH neighbors and free a slot. Otherwise
+     * a 64MB out-of-order copy fills prog_crc_nodes[96]. */
+    {
+        uint32_t i, start = 0, len = 0, crc = 0, ref = 0;
+        msc_test_crc_reset();
+        prog_crc_insert(0, 0x11111111u);
+        prog_crc_insert(1, 0x22222222u);
+        prog_crc_insert(2, 0x33333333u);
+        CHECK(msc_test_crc_only(&start, &len, &ref) &&
+              start == 0 && len == 3,
+              "sequential sectors are one CRC node");
+        msc_test_crc_reset();
+        prog_crc_insert(0, 0x11111111u);
+        prog_crc_insert(2, 0x33333333u);
+        CHECK(msc_test_crc_count() == 2,
+              "gap leaves two CRC nodes");
+        prog_crc_insert(1, 0x22222222u);
+        CHECK(msc_test_crc_only(&start, &len, &crc) &&
+              start == 0 && len == 3 && crc == ref,
+              "right-then-gap merges both sides, CRC matches");
+        CHECK(!msc_test_crc_invalid(),
+              "right-then-gap does not mark the tree full");
+        msc_test_crc_reset();
+        prog_crc_insert(2, 0x33333333u);
+        prog_crc_insert(0, 0x11111111u);
+        prog_crc_insert(1, 0x22222222u);
+        CHECK(msc_test_crc_only(&start, &len, &crc) &&
+              start == 0 && len == 3 && crc == ref,
+              "left-extend gap merges both sides, CRC matches");
+        msc_test_crc_reset();
+        for (i = 0; i < 96u; i++)
+            prog_crc_insert(i * 2u, 0xA0000000u + i);
+        CHECK(msc_test_crc_count() == 96u && !msc_test_crc_invalid(),
+              "96 isolated sectors fill the CRC tree");
+        prog_crc_insert(1, 0xB0000001u);
+        CHECK(msc_test_crc_count() == 95u,
+              "bridging one gap frees a CRC slot");
+        prog_crc_insert(1000, 0xC0000001u);
+        CHECK(!msc_test_crc_invalid() && msc_test_crc_count() == 96u,
+              "freed slot accepts a non-adjacent sector");
+        msc_test_crc_reset();
     }
     CHECK(prepare_calls >= 3, "v3.3 pre-program prepare called per run");
     printf(failures ? "RESULT: %d FAILURES\n" : "RESULT: ALL PASS\n",
